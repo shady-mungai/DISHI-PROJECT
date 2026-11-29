@@ -376,6 +376,50 @@ async function notifyGuardians(ctx: MutationCtx, rule: Doc<"rules">, event: Doc<
   return queued;
 }
 
+// Merged messages name siblings once ("A, B and C did not tap…") instead of
+// repeating the sentence per child. Keyed by the seed's templateVersion, so a
+// rule an admin has since edited falls back to one sentence per child.
+const PLURAL_TEMPLATES: Record<string, { version: number; templates: Record<"en" | "sw", string> }> = {
+  "guardian.meal_served": {
+    version: 3,
+    templates: {
+      en: "{{child}} had lunch at {{school}} today ({{date}}).",
+      sw: "{{child}} wamekula chakula cha mchana {{school}} leo ({{date}}).",
+    },
+  },
+  "guardian.meal_override_served": {
+    version: 1,
+    templates: {
+      en: "{{child}} had lunch at {{school}} today ({{date}}).",
+      sw: "{{child}} wamekula chakula cha mchana {{school}} leo ({{date}}).",
+    },
+  },
+  "guardian.meal_missed": {
+    version: 3,
+    templates: {
+      en: "{{child}} did not tap for lunch at {{school}} on {{date}}. Please check in.",
+      sw: "{{child}} hawakula chakula cha mchana {{school}} tarehe {{date}}. Tafadhali fuatilia.",
+    },
+  },
+  "guardian.marked_absent": {
+    version: 1,
+    templates: {
+      en: "{{child}} were marked absent at {{school}} on {{date}}. Please check in.",
+      sw: "{{child}} wameandikwa hawapo {{school}} tarehe {{date}}. Tafadhali fuatilia.",
+    },
+  },
+};
+const AND: Record<"en" | "sw", string> = { en: " and ", sw: " na " };
+
+export function joinNames(names: string[], language: "en" | "sw"): string {
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")}${AND[language]}${names[names.length - 1]}`;
+}
+
+function pluralTemplate(row: Doc<"notifications">, language: "en" | "sw"): string | undefined {
+  const plural = PLURAL_TEMPLATES[row.ruleKey];
+  return plural && plural.version === row.templateVersion ? plural.templates[language] : undefined;
+}
+
 function stripGreeting(row: Doc<"notifications">, greeting: string): string {
   return row.body.startsWith(greeting) ? row.body.slice(greeting.length) : row.body;
 }
@@ -405,9 +449,34 @@ export const flushCollapsed = internalMutation({
     if (merged.length > 0) {
       const guardian = await ctx.db.get(carrier.guardianId);
       const greeting = guardian ? renderGreeting(guardian.language, guardian.displayName) : "";
-      const ranked = await Promise.all(
-        [carrier, ...merged].map(async (row) => ({ sentence: stripGreeting(row, greeting), priority: await rulePriority(ctx, row.ruleKey) })),
-      );
+      const language = guardian?.language ?? "en";
+      // Rows whose sentence differs only by child share one entry.
+      const groups = new Map<string, { priority: number; sentence: string; plural?: string; vars: Record<string, string>; children: string[] }>();
+      for (const row of [carrier, ...merged]) {
+        const plural = pluralTemplate(row, language);
+        const event = plural ? await ctx.db.get(row.eventId) : null;
+        const vars = event ? (await resolveRecipients(ctx, event)).vars : {};
+        const key = plural && vars.child ? `${row.ruleKey}|${renderTemplate(plural, { ...vars, child: "" })}` : row._id;
+        const group = groups.get(key);
+        if (group) {
+          group.children.push(vars.child);
+          continue;
+        }
+        groups.set(key, {
+          priority: await rulePriority(ctx, row.ruleKey),
+          sentence: stripGreeting(row, greeting),
+          plural,
+          vars,
+          children: vars.child ? [vars.child] : [],
+        });
+      }
+      const ranked = [...groups.values()].map((group) => ({
+        priority: group.priority,
+        sentence:
+          group.plural && group.children.length > 1
+            ? renderTemplate(group.plural, { ...group.vars, child: joinNames(group.children, language) })
+            : group.sentence,
+      }));
       ranked.sort((a, b) => b.priority - a.priority);
       const body = greeting + ranked.map((entry) => entry.sentence).join(SENTENCE_SEPARATOR);
       await ctx.db.patch(carrier._id, { body, segments: smsSegments(body) });

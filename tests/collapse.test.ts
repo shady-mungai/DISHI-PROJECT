@@ -117,6 +117,27 @@ describe("collapse window and digest (D7)", () => {
     expect(bodies.every((body) => body.split("Dear ").length === 2)).toBe(true);
   });
 
+  test("siblings with the same outcome share one sentence instead of one each", async () => {
+    const t = convexTest(schema, modules);
+    const schoolId = await seedFamilies(t);
+    await t.mutation(internal.expectations.startSchoolDay, { schoolId, serviceDate: SCHOOL_DAY, serviceStartAt: SERVICE_START_AT });
+    await t.mutation(internal.ingest.recordBatch, {
+      deviceRef: DEVICE_REF,
+      events: [{ eventId: "tap-0-2", tagUid: "tag-0-2", occurredAt: SERVICE_START_AT }],
+    });
+    await t.mutation(internal.expectations.sweepMissed, { schoolId, serviceDate: SCHOOL_DAY });
+    await runScheduled(t);
+
+    const sent = (await notifications(t)).filter((row) => row.status === "sent");
+    expect(sent.find((row) => row.msisdn === "+25470000000")?.body).toBe(
+      `Dear Guardian 0, Child00 Njeri and Child01 Njeri did not tap for lunch at Pilot Primary on ${SCHOOL_DAY}. Please check in. ` +
+        `Child02 Njeri had lunch at Pilot Primary today (${SCHOOL_DAY}).`,
+    );
+    expect(sent.find((row) => row.msisdn === "+25470000001")?.body).toBe(
+      `Dear Guardian 1, Child10 Njeri, Child11 Njeri and Child12 Njeri did not tap for lunch at Pilot Primary on ${SCHOOL_DAY}. Please check in.`,
+    );
+  });
+
   test("a second event outside the window starts a new one", async () => {
     const t = convexTest(schema, modules);
     await seedFamilies(t);
